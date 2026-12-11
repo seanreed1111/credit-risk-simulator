@@ -1,0 +1,5 @@
+# Ruff settings only for now. The [project] table comes with the first code (see docs/intent.md).
+[tool.ruff]
+target-version = "py312"
+# Code blocks in the Markdown spec and skills are sketches, not source; keep Ruff to real Python files.
+extend-exclude = ["*.md"]

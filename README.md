@@ -21,3 +21,10 @@ v0 is at the spec stage. There is no code yet.
 
 Python 3.12 with uv, `typing.Protocol` at every seam, LangGraph for orchestration, Pydantic,
 structlog, Pydantic Logfire and Pydantic Evals.
+
+## Checks
+
+Every pull request and every push to `main` runs Ruff (lint and format check) and git-secrets (scans the
+files and the full history for AWS keys, private keys and common API tokens). See
+[`.github/workflows/checks.yml`](.github/workflows/checks.yml) and the CI section of `CLAUDE.md` to run
+them locally.

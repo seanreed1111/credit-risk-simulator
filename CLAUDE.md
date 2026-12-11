@@ -17,6 +17,21 @@ uv run pytest -k <name> -x       # one test, stop at first failure
 
 Before you say a change is done, run all four and the import checks below. All must pass.
 
+### CI checks on every pull request and push to main
+
+`.github/workflows/checks.yml` runs Ruff (`ruff check`, `ruff format --check`, Ruff 0.17.7, settings in
+`pyproject.toml`) and git-secrets (AWS patterns plus the patterns in `scripts/git-secrets-setup.sh`, over
+the tracked files and the whole history). To run the secrets scan locally, install
+[git-secrets](https://github.com/awslabs/git-secrets), then:
+
+```bash
+./scripts/git-secrets-setup.sh   # once per clone: registers the patterns
+git secrets --install            # optional: pre-commit hooks that block a secret before it's committed
+git secrets --scan && git secrets --scan-history
+```
+
+Never commit a key, even a revoked one: history is scanned too. Add a true false positive to `.gitallowed`.
+
 ## Architecture rules (these are the point of the project)
 
 1. **Protocols live in `credsim/ports.py`. Nowhere else.** Domain models live in `credsim/domain/`.
