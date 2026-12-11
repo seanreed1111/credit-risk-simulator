@@ -27,7 +27,8 @@ and pytest-bdd.
 
 ## Checks
 
-Every pull request and every push to `main` runs Ruff (lint and format check) and git-secrets (scans the
-files and the full history for AWS keys, private keys and common API tokens). See
+Every pull request and every push to `main` runs Ruff (lint and format check), git-secrets (scans the
+files and the full history for AWS keys, private keys and common API tokens) and zizmor (audits the
+GitHub Actions workflows for risky patterns such as `pull_request_target`). See
 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) and the CI section of `CLAUDE.md` to run
 them locally.

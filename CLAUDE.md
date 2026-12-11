@@ -23,8 +23,11 @@ Before you say a change is done, run all four and the import checks below. All m
 ### CI checks on every pull request and push to main
 
 `.github/workflows/checks.yml` runs Ruff (`ruff check`, `ruff format --check`, Ruff 0.17.7, settings in
-`pyproject.toml`) and git-secrets (AWS patterns plus the patterns in `scripts/git-secrets-setup.sh`, over
-the tracked files and the whole history). To run the secrets scan locally, install
+`pyproject.toml`), git-secrets (AWS patterns plus the patterns in `scripts/git-secrets-setup.sh`, over
+the tracked files and the whole history) and zizmor 1.33.1 (audits `.github/workflows/`; any finding fails
+the job). Check a workflow change locally with `uvx zizmor@1.33.1 .`. Keep every workflow on `pull_request`
+(never `pull_request_target`), with `permissions: contents: read`, actions pinned to a commit SHA and
+`persist-credentials: false` on checkout. To run the secrets scan locally, install
 [git-secrets](https://github.com/awslabs/git-secrets), then:
 
 ```bash
