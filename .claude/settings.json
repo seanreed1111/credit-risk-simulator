@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__logfire__query_run",
+      "mcp__logfire__query_schema_reference",
+      "mcp__logfire__query_find_exceptions_in_file",
+      "mcp__logfire__project_list",
+      "mcp__logfire__token_info",
+      "mcp__logfire__project_logfire_link",
+      "mcp__logfire__project_logfire_ui_link"
+    ]
+  }
+}

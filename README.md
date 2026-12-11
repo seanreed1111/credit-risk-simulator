@@ -1,0 +1,23 @@
+# Credit Desk Simulator
+
+A simulated corporate credit desk. The lender has a loan book against real global companies and
+countries, takes in a stream of news (simulated or real RSS), and a LangGraph analyst decides whether
+each item is **positive, negative or neutral for the lender's portfolio**, and explains why.
+
+The point is the gap between equity and credit views: a debt-funded acquisition or a big buyback can
+cheer shareholders while making lenders worse off. Simulated news carries a hidden ground-truth label,
+so the analyst can be scored against a baseline.
+
+## Status
+
+v0 is at the spec stage. There is no code yet.
+
+- [`docs/intent.md`](docs/intent.md): the v0 intent, covering scope, domain model, architecture,
+  observability, record and replay, and evaluation.
+- [`docs/claude-setup.md`](docs/claude-setup.md): the Claude Code setup in this repo
+  (`CLAUDE.md`, `.claude/`, `.mcp.json`) and how to connect the Logfire MCP server.
+
+## Planned stack
+
+Python 3.12 with uv, `typing.Protocol` at every seam, LangGraph for orchestration, Pydantic,
+structlog, Pydantic Logfire and Pydantic Evals.

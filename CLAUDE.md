@@ -1,0 +1,121 @@
+# credsim: notes for coding agents
+
+Credit desk simulator: a simulated lender's book of real companies and countries, a news stream
+(simulated or RSS), and a LangGraph analyst that says whether each item is positive, negative or
+neutral for the lender, and why. The spec is `docs/intent.md`; section numbers below (§5, §7...)
+point into it. Read the relevant section before changing a component.
+
+## Commands
+
+```bash
+uv sync                          # install (Python 3.12)
+uv run ruff check . && uv run ruff format --check .
+uv run pyright                   # strict mode; adapters are checked against their Protocols structurally
+uv run pytest                    # unit + graph tests; no network, no API key
+uv run pytest -k <name> -x       # one test, stop at first failure
+```
+
+Before you say a change is done, run all four and the import checks below. All must pass.
+
+## Architecture rules (these are the point of the project)
+
+1. **Protocols live in `credsim/ports.py`. Nowhere else.** Domain models live in `credsim/domain/`.
+   Adapters in `credsim/adapters/` implement the Protocols (§5).
+2. **Only the composition root picks adapters.** `credsim/app.py`, driven by `config.toml`, is the one
+   place that imports from `credsim/adapters/`. Domain code, graph nodes, the CLI, the dashboard and the
+   evals depend on `ports.py` only. No DI framework: constructor injection and plain functions.
+3. **Every Protocol has an in-memory fake in `tests/fakes.py`, and every adapter ships with a test.**
+   The whole pipeline must run in unit tests with no network and no API key. For LLMs use LangChain's
+   fake chat models; for logs use `structlog.testing.capture_logs`.
+4. **Nothing outside `credsim/agents/` imports LangGraph.** `LangGraphAnalyst`
+   (`adapters/analysts/langgraph_analyst.py`) calls `agents.build_analyst_graph(deps)` and keeps the result
+   behind `CreditAnalyst`; it does not import `langgraph` itself. The CLI, dashboard and evals only see
+   `CreditAnalyst`. (LangChain core types such as `BaseChatModel` are allowed outside `agents/`: they are
+   the LLM seam, §5 "Rules of the road".)
+5. **Deterministic parts stay plain Python:** portfolio and exposure math, the news generator, the rules
+   engine (`RuleBook`), entity graph expansion, aggregation arithmetic, validation, the eval harness. No
+   LLM calls and no LangGraph in them.
+6. **Ground truth stays independent of the thing being graded** (§4.5, §9.3a).
+   - Analyst code (`agents/`, `adapters/analysts/`) never reads `GroundTruth`, `LabeledNewsSource` or the
+     generator's `CreditEvent`s. It sees `NewsItem` text plus book data from tools, nothing else.
+   - The generator and ground-truth code never import `agents/`, an analyst, or a chat model.
+   - Never change a rule, a status weight or a seed attribute to make an end-to-end eval pass. Rules are
+     judged by their table-driven tests and the hand-labelled rules set. If the analyst and ground truth
+     disagree, report it; don't "fix" whichever side is easier.
+   - Never write or edit the expected answers in the hand-labelled rules set. Draft a scenario if asked,
+     mark it unreviewed, and leave the label to a person.
+7. **LLM-calling adapters take a `BaseChatModel` in their constructor** and never build one themselves.
+   That is how replay swaps in `ReplayChatModel` (§11.3). The same goes for anything else that does I/O:
+   inject it, so replay and tests can replace it.
+8. **Simulated news stays labelled** (§4.6): `is_simulated=True`, `source="SimWire"`, `[SIMULATED]` on
+   every displayed or exported headline, and no real individuals named in generated text.
+
+Import checks (each must print nothing):
+
+```bash
+rg -l '^\s*(from|import)\s+langgraph' credsim | rg -v '^credsim/agents/'
+rg -l 'credsim\.adapters|from \.+adapters' credsim | rg -v '^credsim/(app\.py|adapters/)'
+rg -l 'GroundTruth|LabeledNewsSource|ground_truth' credsim/agents credsim/adapters/analysts
+```
+
+## Errors and logging (§10)
+
+- Raise a `CredsimError` subclass from `credsim/observability/errors.py` with a stable `code`, `category`,
+  `retryable`, `remediation` and `context`. Add a new code to the taxonomy rather than raising a bare
+  exception.
+- Log once, where the error is handled. Lower layers raise with context attached; they don't log and re-raise.
+- Bind context with `structlog.contextvars` at the boundary where it becomes known (§10.2); don't pass
+  `run_id` or `item_id` around by hand.
+- Never log secrets or raw prompt bodies above DEBUG.
+- Every ERROR line must carry `error.code`, `trace_id` and a working `replay_cmd`. If you add a failure
+  path, add a test with `capture_logs` that checks those keys.
+
+## Record, replay and evals without an API key (§9.5, §11.3)
+
+A recorded demo run ships in `runs/`. Strict replay serves every LLM and tool call from the recording,
+so it needs no `ANTHROPIC_API_KEY` and makes zero model calls:
+
+```bash
+uv run credsim runs list                              # find the demo run id and eval run ids
+env -u ANTHROPIC_API_KEY uv run credsim replay <run_id> --strict
+uv run credsim diff <run_id> <replay_run_id>          # what changed, case by case
+```
+
+Unsetting the key proves the point: a strict replay that tries a live call fails instead of spending money.
+
+- `REPLAY_MISS` means a call's input hash no longer matches the recording: you changed a prompt, a
+  schema, tool output or code upstream of an LLM call. If the change is intended, bump `prompt_version`
+  and re-record (that needs a live key and costs money, so ask the developer first). If not, you found
+  the regression.
+- Never run `--live`, `credsim eval` without `--source replay:...`, or `--paraphrase` without being asked:
+  they call the paid API.
+- Span-based eval checks (`HasMatchingSpan`) need the Logfire SDK configured, but not a Logfire account.
+  Locally, configure it so nothing is sent (`send_to_logfire=False`); `NoopTelemetry` skips those checks.
+
+## Traces: the Logfire MCP server
+
+`.mcp.json` registers Logfire's remote MCP server as `logfire`. Use it when a question is about what a
+run actually did: the span tree for a `trace_id` from an error line, slow nodes, token cost, how often a
+node retried, or whether LangGraph spans show up at all. Typical calls:
+
+- `query_schema_reference` first, to see the table and column names, then `query_run` with SQL, for example
+  all spans of one trace ordered by start time, filtered on `trace_id = '<id>'`.
+- `query_find_exceptions_in_file` to find exceptions raised from one source file.
+- `project_logfire_ui_link` to hand the developer a link to the trace.
+
+Use only the query and project tools. Don't create or change dashboards, alerts, channels or managed
+variables unless the developer asks. Logfire only has data for runs that were sent to it; for replays,
+tests and local runs with `send_to_logfire=False`, read `logs/credsim.jsonl` and the run archive instead.
+If the server isn't connected, carry on without it.
+
+## Skills in `.claude/skills/`
+
+- `add-adapter`: a new implementation of a Protocol, or a new Protocol, end to end.
+- `add-event-type`: a news event type in every place it must appear, plus the completeness checks.
+- `debug-from-log`: from a structlog error line to the failing node, via strict replay and diff.
+
+## Style
+
+Python 3.12, Pydantic v2 models, `typing.Protocol` (add `@runtime_checkable` only where code uses
+`isinstance`), full type hints (pyright strict), ruff for lint and format. Keep functions small and pure
+where the domain allows. Config values such as status weights and thresholds live in `config.toml`, not code.
