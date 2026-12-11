@@ -46,7 +46,6 @@ won't match it; you'll be asked before each query instead.
 ## Names these files assume that intent.md doesn't fix yet
 
 - Registries in the completeness test (`taxonomy.EVENT_TYPES`, `taxonomy.FAMILY_OF`, `rules.RULES`,
-  `templates.TEMPLATES`, `simulated.DISTRIBUTIONS`) and the `tests/rules/`, `tests/adapters/`,
+  `templates.TEMPLATES`, `simulated.DISTRIBUTIONS`) and the `tests/unit/rules/`, `tests/adapters/`,
   `tests/fixtures/` folders.
-- Where the hand-labelled rules set and the extraction set are stored, and the rule-card generator.
 - `credsim replay` printing or writing a new run id that `credsim diff` can compare against the original.

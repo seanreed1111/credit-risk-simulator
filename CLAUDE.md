@@ -50,17 +50,20 @@ Never commit a key, even a revoked one: history is scanned too. Add a true false
 
 ## Architecture rules (these are the point of the project)
 
-1. **Protocols live in `src/credsim/ports.py`. Nowhere else.** Domain models live in `src/credsim/domain/`.
-   Adapters in `src/credsim/adapters/` implement the Protocols (§5).
+1. **Protocols live in `src/credsim/ports.py`. Nowhere else.** `src/credsim/domain/` holds the shared
+   models (`models.py`), exposure math, the event taxonomy (`taxonomy.py`) and the rulebook (`rules/`, one
+   module per family). It's pure Python with no I/O and imports nothing else from `credsim`. Adapters in
+   `src/credsim/adapters/` implement the Protocols (§5).
 2. **Only the composition root picks adapters.** `src/credsim/app.py`, driven by `Settings`, is the one
-   place that imports from `src/credsim/adapters/`. Domain code, graph nodes, the CLI, the dashboard and the
-   evals depend on `ports.py` only. No DI framework: constructor injection and plain functions.
+   place that imports from `src/credsim/adapters/`. Graph nodes, the CLI, the dashboard and the evals
+   depend on `ports.py` and `domain/` only. No DI framework: constructor injection and plain functions.
 3. **Every Protocol has an in-memory fake in `tests/fakes.py`, and every adapter ships with a test.**
    The whole pipeline must run in unit tests with no network and no API key. For LLMs use LangChain's
    fake chat models; for logs use `structlog.testing.capture_logs`.
 4. **Nothing outside `src/credsim/agents/` imports LangGraph.** `LangGraphAnalyst`
-   (`adapters/analysts/langgraph_analyst.py`) calls `agents.build_analyst_graph(deps)` and keeps the result
-   behind `CreditAnalyst`; it does not import `langgraph` itself. The CLI, dashboard and evals only see
+   (`adapters/analysts/langgraph_analyst.py`) calls `agents.analyst_graph.build_analyst_graph(deps)` and
+   keeps the result behind `CreditAnalyst`; it does not import `langgraph` itself. Graph nodes live in
+   `agents/nodes/`, one module each; the LLM extractor (`LlmEventExtractor`) is in `agents/nodes/extract.py`. The CLI, dashboard and evals only see
    `CreditAnalyst`. (LangChain core types such as `BaseChatModel` are allowed outside `agents/`: they are
    the LLM seam, §5 "Rules of the road".)
 5. **Deterministic parts stay plain Python:** portfolio and exposure math, the news generator, the rules
@@ -71,7 +74,8 @@ Never commit a key, even a revoked one: history is scanned too. Add a true false
      generator's `CreditEvent`s. It sees `NewsItem` text plus book data from tools, nothing else.
    - The generator and ground-truth code never import `agents/`, an analyst, or a chat model.
    - Never change a rule, a status weight or a seed attribute to make an end-to-end eval pass. Rules are
-     judged by their table-driven tests and the hand-labelled rules set. If the analyst and ground truth
+     judged by their table-driven tests, their `features/rules/` scenarios and the hand-labelled rules set
+     (`evals/datasets/rules_handlabelled_v1.yaml`). If the analyst and ground truth
      disagree, report it; don't "fix" whichever side is easier.
    - Never write or edit the expected answers in the hand-labelled rules set. Draft a scenario if asked,
      mark it unreviewed, and leave the label to a person.
@@ -87,6 +91,7 @@ Import checks (each must print nothing):
 rg -l '^\s*(from|import)\s+langgraph' src/credsim | rg -v '^src/credsim/agents/'
 rg -l 'credsim\.adapters|from \.+adapters' src/credsim | rg -v '^src/credsim/(app\.py|adapters/)'
 rg -l 'GroundTruth|LabeledNewsSource|ground_truth' src/credsim/agents src/credsim/adapters/analysts
+rg -lP '^\s*(from|import)\s+credsim\.(?!domain\b)' src/credsim/domain   # domain imports only domain
 ```
 
 ## Errors and logging (§10)
@@ -103,23 +108,38 @@ rg -l 'GroundTruth|LabeledNewsSource|ground_truth' src/credsim/agents src/credsi
 
 ## Record, replay and evals without an API key (§9.5, §11.3)
 
-A recorded demo run ships in `runs/`. Strict replay serves every LLM and tool call from the recording,
+The demo recording `runs/demo/demo-v0-seed42/` ships in the repo (`JsonlRunArchive` format; every
+other run under `runs/` is git-ignored). Strict replay serves every LLM and tool call from the recording,
 so it needs no `ANTHROPIC_API_KEY` and makes zero model calls:
 
 ```bash
-uv run credsim runs list                              # find the demo run id and eval run ids
+env -u ANTHROPIC_API_KEY uv run credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42
 env -u ANTHROPIC_API_KEY uv run credsim replay <run_id> --strict
+uv run credsim replay <run_id> --item <item_id> --show-diff   # text diff of a changed call input
 uv run credsim diff <run_id> <replay_run_id>          # what changed, case by case
+uv run credsim runs list                              # other run ids
 ```
+
+Eval datasets are versioned files in `evals/datasets/` (`analyst_golden_v1.jsonl`,
+`extraction_tricky_v1.yaml`, `rules_handlabelled_v1.yaml`, `chat_golden_v1.yaml`), named by file stem.
+A new version is a new file, never an edit.
 
 Unsetting the key proves the point: a strict replay that tries a live call fails instead of spending money.
 
-- `REPLAY_MISS` means a call's input hash no longer matches the recording: you changed a prompt, a
-  schema, tool output or code upstream of an LLM call. If the change is intended, bump `prompt_version`
-  and re-record (that needs a live key and costs money, so ask the developer first). If not, you found
-  the regression.
-- Never run `--live`, `credsim eval` without `--source replay:...`, or `--paraphrase` without being asked:
-  they call the paid API.
+- Recordings are looked up by position (`run_id`, `item_id`, node, obligor, call index), and the input
+  fingerprints are compared after that.
+  - `REPLAY_MISS`: no recording at that position. The graph took a different path (new or dropped call,
+    different candidates).
+  - `REPLAY_INPUT_CHANGED`: a recording exists but its input differs. The error names the parts that
+    changed (prompt version, system prompt, messages, tool schemas, model and params); `--show-diff`
+    prints the text. You changed a prompt, a schema, tool output or code upstream of an LLM call.
+  - If the change is intended, bump `prompt_version` and re-record with
+    `credsim eval --dataset analyst_golden_v1 --record --run-id demo-v0-seed42` (that needs a live key and
+    costs money, so ask the developer first). If not, you found the regression.
+- Never run `--live`, `--record`, `credsim eval` without `--from-run`, or `--paraphrase` without being
+  asked: they call the paid API.
+- Rule cards: `uv run credsim rules cards` regenerates `docs/rule_cards.md` from the rule registry and
+  `features/rules/*.feature`. Run it after changing a rule or its scenarios; CI will fail on a stale file.
 - Span-based eval checks (`HasMatchingSpan`) need the Logfire SDK configured, but not a Logfire account.
   Locally, configure it so nothing is sent (`send_to_logfire=False`); `NoopTelemetry` skips those checks.
 

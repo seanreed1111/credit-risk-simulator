@@ -244,10 +244,11 @@ __marimo__/
 .claude/settings.local.json
 
 # Run outputs (§12.5): logs, eval reports, recordings and manifests.
-# The demo run that ships in the repo needs a `!` exception here once its path is fixed.
+# runs/demo/ is the recorded demo run that ships in the repo, so it stays tracked.
 logs/
 reports/
-runs/
+runs/*
+!runs/demo/
 
 # SQLite stores, checkpoints and run archives
 *.db

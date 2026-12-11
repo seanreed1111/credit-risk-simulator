@@ -30,7 +30,7 @@ Note these keys: `run_id`, `run_mode`, `item_id`, `node`, `attempt`, `obligor_id
 | `llm_provider` | Rate limit, timeout, auth | Not a code bug. Check the key or back off; stop here |
 | `llm_output` | Model output failed schema or grounding in `validate` | Step 3; the cause is usually in `assess` or `extract` |
 | `tool` | Unknown entity from a tool | Usually a resolver or entity-graph bug; step 3, then look at `resolve`/`expand` |
-| `replay` (`REPLAY_MISS`) | Prompt, schema or code changed since recording | Step 4 |
+| `replay` (`REPLAY_MISS`, `REPLAY_INPUT_CHANGED`) | The graph took a different path, or a call's input changed since recording | Step 4 |
 | `persistence` | DB path or lock | Check `runs.db` / store path; retryable |
 | `eval` | A case or evaluator failed | Step 3 with the eval run id; the line names the case and evaluator |
 | `internal` | Bug | Step 3 |
@@ -63,15 +63,23 @@ What the result tells you:
 - **No error:** something nondeterministic leaked in (wall-clock time instead of the injected `Clock`,
   unseeded randomness, dict or set ordering, an un-recorded external call). Look for it in the node named
   in the log and upstream of it.
-- **`REPLAY_MISS`:** go to step 4.
+- **`REPLAY_MISS` or `REPLAY_INPUT_CHANGED`:** go to step 4.
 
-## 4. REPLAY_MISS: find the drift
+## 4. Replay errors: find the drift
 
-The error names the `CallKey` position (node, obligor, call index) and the differing input hash.
+Recordings are looked up by position, `CallKey` (run, item, node, obligor, call index); the input
+fingerprints are compared after that.
+
+- **`REPLAY_MISS`:** no recording at that position, so the graph took a different path: a new or dropped
+  call, or different candidates from `resolve`/`expand`. Diff the node outputs before that position
+  (step 5) to find where the path split.
+- **`REPLAY_INPUT_CHANGED`:** the recording exists but its input differs. The error names the parts that
+  changed with old and new hashes (prompt version, system prompt, messages, tool schemas, model and params).
 
 ```bash
 uv run credsim replay <run_id> --item <item_id> --strict 2>&1 | tail -n 20
-git diff <manifest git_sha> -- src/credsim/agents/prompts.py src/credsim/agents/tools.py src/credsim/adapters/generation/taxonomy.py
+uv run credsim replay <run_id> --item <item_id> --show-diff       # text diff of the changed input
+git diff <manifest git_sha> -- src/credsim/agents/prompts.py src/credsim/agents/tools.py src/credsim/agents/nodes/ src/credsim/domain/taxonomy.py
 ```
 
 Compare the recorded request for that call with what the code now builds. Common causes: an edited
@@ -117,12 +125,13 @@ Typical locations by symptom:
    as a LangChain fake chat model response. Deterministic nodes (`expand`, `apply_rules`, `aggregate`,
    `validate`) get a plain unit test; no graph needed.
 2. Fix the code. If the fix is a prompt change, bump its `prompt_version`.
-3. Re-run the strict replay. A code fix should now pass; a prompt fix will raise `REPLAY_MISS` for that
-   node, which is expected.
+3. Re-run the strict replay. A code fix should now pass; a prompt fix will raise `REPLAY_INPUT_CHANGED`
+   for that node, which is expected.
 4. Only if the developer agrees to live calls, check a prompt fix with a fork:
    `uv run credsim replay <run_id> --item <item_id> --from-node <node> --live`, then `credsim diff` the
    fork against the original.
-5. Run the full checks (`ruff`, `pyright`, `pytest`) and the strict replay of the shipped demo run.
+5. Run the full checks (`ruff`, `pyright`, `pytest`) and the eval from the shipped demo recording:
+   `env -u ANTHROPIC_API_KEY uv run credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42`.
 
 ## Report
 

@@ -269,7 +269,7 @@ Severity is the rule's magnitude × status weight × the obligor's sensitivity (
 - One registered rule per type, e.g. `@rule("acquisition") def acquisition(event, obligor_ctx) -> RuleOutcome`, returning a list of `ChannelEffect(channel, sign, magnitude, hits: PD | LGD | EAD, code)` or `needs_judgement(reason)`.
 - `obligor_ctx` carries the counterparty profile and **our facilities** (seniority, currency, floating or fixed, derivative direction), because the same event can be good for the borrower and bad for us.
 - Rule codes (`ACQ_DEBT_FUNDED_LEVERAGE_UP`, `REFI_SECURED_PRIMING`, ...) appear in every rationale and in the dashboard, so any impact traces back to a rule.
-- The rulebook is versioned (`rulebook@v1`) and recorded in every run manifest. Each rule has table-driven unit tests and a short "rule card" (inputs, logic, examples) generated into the docs.
+- The rulebook is versioned (`rulebook@v1`) and recorded in every run manifest. Each rule has table-driven unit tests and a short "rule card" (inputs, logic, examples). `credsim rules cards` generates `docs/rule_cards.md` from the rule registry and the matching `features/rules/*.feature` scenarios, and CI fails if the committed file is stale.
 - Noise: 20 to 25% of simulated items are irrelevant (entity not in the book and not linked), plus a slice of ambiguous or rumour-grade items where the right answer is neutral or low-severity.
 
 ### 4.4 Randomisation
@@ -304,11 +304,28 @@ Generated stories about real firms are fiction, and some event types (restatemen
 
 ## 5. Component seams (Protocols)
 
-The core is written against protocols in `credsim/ports.py`. Adapters in `credsim/adapters/` implement them. Wiring happens in one composition root (`credsim/app.py`), which reads a single typed `Settings` object (§12.1) and nothing else. No DI framework: constructor injection and plain functions.
+The core is written against protocols in `src/credsim/ports.py`, using the shared models in `src/credsim/domain/`. Adapters in `src/credsim/adapters/` implement the protocols. Wiring happens in one composition root (`src/credsim/app.py`), which reads a single typed `Settings` object (§12.1) and nothing else. No DI framework: constructor injection and plain functions.
 
 ```python
-from typing import Protocol, Iterable, runtime_checkable
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import AbstractContextManager
 from datetime import datetime
+from typing import Protocol, runtime_checkable
+
+from langchain_core.callbacks import BaseCallbackHandler
+from opentelemetry.trace import Span
+from structlog.typing import Processor
+
+from credsim.domain.models import (
+    Assessment, Counterparty, Country, EdgeType, EntityMention, Facility, GraphEdge,
+    GroundTruth, NewsItem, Obligor, ResolvedEntity, RollupFilter, RollupKey, RollupRow,
+)
+from credsim.domain.taxonomy import CreditEvent
+from credsim.domain.rules import ObligorContext, RuleOutcome
+from credsim.replay.models import CallKey, RecordedCall, RunManifest, RunSummary
+from credsim.evals.models import EvalResult
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
@@ -330,7 +347,7 @@ class PortfolioRepository(Protocol):
 
 class EntityGraph(Protocol):
     def neighbours(self, entity_id: str, edge_types: set[EdgeType] | None = None,
-                   max_hops: int = 1) -> list[Link]: ...
+                   max_hops: int = 1) -> list[GraphEdge]: ...
 
 class EntityResolver(Protocol):
     def resolve(self, mentions: list[EntityMention]) -> list[ResolvedEntity]: ...
@@ -389,10 +406,10 @@ class EvalRunner(Protocol):
 | `PortfolioRepository` | `YamlPortfolio` (reads seed files), `SqlitePortfolio` |
 | `EntityGraph` | `InMemoryEntityGraph` (built from the repository; networkx or plain dicts) |
 | `EntityResolver` | `AliasResolver` (exact + fuzzy over names, aliases, tickers), optional LLM tiebreak |
-| `EventExtractor` | `LlmEventExtractor` (structured output against the taxonomy schemas), `OracleExtractor` (returns the generator's own event; for testing rules and graph without the LLM) |
-| `ImpactRules` | `RuleBook` |
+| `EventExtractor` | `LlmEventExtractor` in `agents/nodes/extract.py` (structured output against the taxonomy schemas; the `extract` node wraps it), `OracleExtractor` in `adapters/generation/oracle.py` (returns the generator's own event, for testing rules and graph without the LLM) |
+| `ImpactRules` | `RuleBook` in `domain/rules/` (pure Python, no I/O, so it lives with the domain, not in `adapters/`) |
 | `NewsRenderer` | `TemplateRenderer`, `LlmParaphraseRenderer` |
-| `CreditAnalyst` | `LangGraphAnalyst` in `rules_first` mode (default) or `llm_judgement` mode, `BaselineSentimentAnalyst`, `MaskedNamesAnalyst` (wraps another analyst, see §9.4) |
+| `CreditAnalyst` | `LangGraphAnalyst` in `adapters/analysts/langgraph_analyst.py`, a thin wrapper that calls `agents.analyst_graph.build_analyst_graph(deps)` and holds no LangGraph code itself, in `rules_first` mode (default) or `llm_judgement` mode, `BaselineSentimentAnalyst`, `MaskedNamesAnalyst` (wraps another analyst, see §9.4) |
 | `AssessmentStore`, `NewsStore` | `SqliteStore`, `InMemoryStore` (tests) |
 | `Telemetry` | `LogfireTelemetry` (default), `LangfuseTelemetry`, `OtlpTelemetry` (any OTLP backend), `CompositeTelemetry` (several at once), `NoopTelemetry` (tests) |
 | `RunRecorder`, `RunArchive` | `SqliteRunArchive` (default), `JsonlRunArchive` (portable, easy to diff), `NullRecorder` |
@@ -400,7 +417,7 @@ class EvalRunner(Protocol):
 
 **Rules of the road**
 
-- Domain code and LangGraph nodes import from `ports.py` only, never from `adapters/`.
+- `domain/` imports nothing else from `credsim`. `agents/` (graphs and nodes) imports from `ports.py` and `domain/` only, never from `adapters/`. `agents/` is the only package that imports LangGraph.
 - Where a standard interface already exists, it *is* the seam, and we don't wrap it again: LangChain's `BaseChatModel` for LLMs (it has fake models for tests), structlog's bound logger for logging (tests use `structlog.testing.capture_logs`), and the OpenTelemetry API for spans created inside libraries. `Telemetry` only covers what our own code configures and opens.
 - Run pyright or mypy in strict mode in CI so adapters are checked against their protocols structurally.
 - Every protocol gets an in-memory fake, so the whole pipeline runs in unit tests without a network or an API key.
@@ -561,17 +578,19 @@ A ReAct-style agent (`create_react_agent` or a hand-built `agent → ToolNode` l
 
 ```
 credsim seed                                  # load YAML seed
-credsim generate --n 200 --seed 42 [--paraphrase] [--out golden.jsonl]
+credsim generate --n 200 --seed 42 [--paraphrase] [--out evals/datasets/analyst_golden_v1.jsonl]
 credsim ingest --source sim|replay|rss        # pull from any NewsSource
 credsim classify [--analyst langgraph|baseline|masked]
 credsim run --source sim --ticks 30           # ingest + classify on the clock
-credsim eval --source replay:golden.jsonl [--analyst ...]
+credsim eval --dataset analyst_golden_v1 [--analyst ...]              # live models
+credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42    # from a recording, strict, no API key
 credsim chat
 credsim runs list | show <run_id>
-credsim replay <run_id> [--item ID] [--strict]          # deterministic, no API calls
+credsim replay <run_id> [--item ID] [--strict] [--show-diff]   # deterministic, no API calls
 credsim replay <run_id> --item ID --from-node assess --live   # fork: re-run from a node with a live model
 credsim diff <run_a> <run_b>                              # what changed between two runs
 credsim config show                                       # resolved settings and where each value came from
+credsim rules cards                                       # regenerate docs/rule_cards.md
 ```
 
 `--source` and `--analyst` just pick adapters in the composition root. That's the protocol design showing up in the UX.
@@ -607,7 +626,7 @@ What it does **not** do is record and replay runs. That's §11.
 - **Extraction golden set:** the same items, scored against the generator's own `CreditEvent`s, plus ~50 hand-written items with tricky wording (rumour vs announced, two events in one story, buyback funding only implied).
 - **Rules set:** ~40 hand-labelled scenarios checked against the rulebook by a person with credit experience, independent of the generator.
 - **Chat golden set:** ~30 questions with expected facts computed from the portfolio ("total EAD to Brazil including operators" → a number with tolerance), plus "why" questions about stored assessments.
-- Datasets are versioned files; every eval run records the dataset version in its run manifest (§11).
+- Datasets are versioned files in `evals/datasets/` (`analyst_golden_v1.jsonl`, `extraction_tricky_v1.yaml`, `rules_handlabelled_v1.yaml`, `chat_golden_v1.yaml`); `--dataset analyst_golden_v1` names one by file stem. A new version is a new file, never an edit. Every eval run records the dataset name and file hash in its run manifest (§11).
 
 ### 9.3 Evaluators
 
@@ -656,7 +675,7 @@ Real companies bring model priors into the room, so the eval adds two checks:
 
 | Mode | When | What it catches |
 |---|---|---|
-| Replay (strict) | Every PR in CI; free and deterministic | Code regressions: same recorded model outputs, different result means our code changed behaviour |
+| Replay (strict) | Every PR in CI; free and deterministic: `credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42` | Code regressions: same recorded model outputs, different result means our code changed behaviour. A changed prompt fails with `REPLAY_INPUT_CHANGED` and needs a re-record (§11.3) |
 | Live | On demand and nightly | Model, prompt and data regressions |
 | Online | On the RSS source | No ground truth, so only schema, grounding, trajectory and judge checks on live items |
 
@@ -699,7 +718,7 @@ All our exceptions subclass `CredsimError`, which carries a stable `code`, a `ca
 | `llm_provider` | `LLM_RATE_LIMITED`, `LLM_TIMEOUT`, `LLM_AUTH` | Rate limit / timeout: yes | Back off, or fix API key |
 | `llm_output` | `ANALYST_SCHEMA_INVALID`, `ANALYST_UNGROUNDED_NUMBER` | Yes, via the validate loop | Inspect prompt and recorded response; replay command given |
 | `tool` | `TOOL_UNKNOWN_ENTITY`, `TOOL_ERROR` | Depends | Usually a resolver or graph bug; names the entity |
-| `replay` | `REPLAY_MISS` (strict mode found no recording for a call) | No | Prompt or code changed since recording; shows the diffing input hash |
+| `replay` | `REPLAY_MISS` (no recording at this call position), `REPLAY_INPUT_CHANGED` (a recording exists but its input differs) | No | Names the call position and which input part changed (prompt version, system prompt, messages, tool schemas, model params), with both hashes and a `credsim replay ... --show-diff` command; re-record if the change was intended |
 | `persistence` | `STORE_WRITE_FAILED` | Yes | Check DB path and locks |
 | `eval` | `EVAL_CASE_FAILED` | No | Points at the case and the failing evaluator |
 | `internal` | anything unexpected | No | Bug: full traceback plus replay command |
@@ -720,12 +739,12 @@ Example:
 ```json
 {"timestamp":"2026-12-11T01:20:03.112Z","level":"error","event":"node_failed",
  "run_id":"run_20261211_0119_a3f","run_mode":"sim","item_id":"sim_0142","node":"validate","attempt":2,
- "obligor_id":"cp_abinbev","error":{"code":"ANALYST_UNGROUNDED_NUMBER","category":"llm_output","retryable":false,
- "remediation":"ead_affected 72000000 not found in facilities for cp_abinbev (expected 65000000). Inspect the assess prompt for this obligor.",
+ "obligor_id":"cp_abinbev","error":{"code":"ANALYST_UNGROUNDED_NUMBER","category":"llm_output","retryable":true,"retries_left":0,
+ "remediation":"ead_affected 72000000 not found in facilities for cp_abinbev (expected 65000000). Retries used up; inspect the assess prompt for this obligor and fork from assess.",
  "validation_errors":[{"loc":["impacts",0,"ead_affected"],"msg":"does not match portfolio"}]},
  "model":"claude-sonnet-5-5","prompt_version":"assess@v3",
  "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7",
- "replay_cmd":"credsim replay run_20261211_0119_a3f --item sim_0142 --from-node assess"}
+ "replay_cmd":"credsim replay run_20261211_0119_a3f --item sim_0142 --from-node assess --live"}
 ```
 
 ### 10.5 Rules
@@ -787,9 +806,10 @@ Using the Logfire SDK purely as a local OpenTelemetry setup inside `LangfuseTele
 
 ### 11.3 Recordings (deterministic replay)
 
-- **What's recorded:** every LLM call (full request, response, model, params, token usage, latency) and every tool call (args, result), keyed by `CallKey = (run_id, item_id, node, obligor_id, call_index, input_hash)`. Plus raw ingested news (RSS items are stored, so replaying a real-news run never refetches) and the **run manifest**: git sha, config hash, seed, dataset version, model ids, prompt versions, package versions.
+- **What's recorded:** every LLM call (full request, response, model, params, token usage, latency) and every tool call (args, result). Each is stored under its **position**, `CallKey = (run_id, item_id, node, obligor_id, call_index)`, with its input fingerprints kept alongside rather than in the key: an overall `input_hash` and one hash per part (`prompt_version`, system prompt, messages, tool schemas, model and params). Plus raw ingested news (RSS items are stored, so replaying a real-news run never refetches) and the **run manifest**: git sha, config hash, seed, dataset version, model ids, prompt versions, package versions.
 - **How replay works:** in replay mode the composition root injects a `ReplayChatModel` (implements `BaseChatModel`) and replaying tool wrappers that serve recorded outputs from `RunArchive.lookup()`. The graph code doesn't know it's replaying.
-- **Strict vs lenient:** strict replay raises `REPLAY_MISS` if any call's `input_hash` differs from the recording, which pinpoints prompt or code drift. Lenient replay falls through to the live model on a miss.
+- **Strict vs lenient:** `lookup()` finds the recording by position, then the replaying model compares fingerprints. No recording at that position raises `REPLAY_MISS` (the graph took a different path). A recording whose input differs raises `REPLAY_INPUT_CHANGED`, naming the parts that changed with old and new hashes, e.g. "assess call 0 for cp_abinbev: system prompt changed (assess@v3 → assess@v4)". `credsim replay <run_id> --item ID --show-diff` prints the text diff. Lenient replay falls through to the live model on either error and logs it.
+- **Demo recording:** `runs/demo/demo-v0-seed42/` is a strict-replayable recording of the full analyst golden set, in `JsonlRunArchive` format so it diffs in review. It's committed (`.gitignore` has `runs/*` and `!runs/demo/`); every other run stays local. Re-record after an intended prompt or model change with `credsim eval --dataset analyst_golden_v1 --record --run-id demo-v0-seed42`.
 - **Fork from a node:** combine both: recorded outputs for nodes before `--from-node`, a live model from that node on, written as a new run linked to its parent. That's the "what if I change the assess prompt for this one item?" loop.
 - **Diff:** `credsim diff <run_a> <run_b>` compares assessments and per-node outputs, which is how prompt or model changes get reviewed.
 
@@ -831,7 +851,7 @@ LangGraph and Protocols are fixed. The rest are defaults; change any of them.
 
 ### 12.1 Configuration: pydantic-settings is the only source
 
-Every flag, environment variable and config value goes through one typed `Settings` model in `credsim/settings.py`. No module reads `os.environ`, `os.getenv` or a config file itself (the one exception, writing third-party variables, is below); a ruff banned-API rule (`TID251`) bans `os.environ` / `os.getenv` outside `settings.py` and `app.py`, so a stray one fails CI.
+Every flag, environment variable and config value goes through one typed `Settings` model in `src/credsim/settings.py`. No module reads `os.environ`, `os.getenv` or a config file itself (the one exception, writing third-party variables, is below); a ruff banned-API rule (`TID251`) bans `os.environ` / `os.getenv` outside `settings.py` and `app.py`, so a stray one fails CI.
 
 **Shape.** Nested Pydantic models, one per concern, so each adapter gets only its own slice:
 
@@ -851,7 +871,7 @@ class Settings(BaseSettings):
     rules: RulesSettings                    # rulebook version, status weights, neutral band
     telemetry: TelemetrySettings            # backend = "logfire" | "langfuse" | "both" | "none", sampling
     logging: LoggingSettings                # level, json / console, log dir
-    replay: ReplaySettings                  # mode = "record" | "strict" | "off", runs dir
+    replay: ReplaySettings                  # mode = "record" | "strict" | "lenient" | "off", runs dir, from_run
     evals: EvalSettings                     # dataset path and version, judge model
     secrets: SecretSettings                 # ANTHROPIC_API_KEY, LOGFIRE_TOKEN, LANGFUSE_* as SecretStr
 ```
@@ -891,7 +911,7 @@ Common commands, all through uv:
 uv sync                         # create the env from uv.lock
 uv run pytest                   # unit, graph and BDD tests
 uv run pytest -m bdd            # behaviour specs only
-uv run credsim eval ...         # evals
+uv run credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42   # evals from the recording
 uv build                        # sdist + wheel via hatchling
 uvx hatch version minor         # bump the version
 ```
@@ -914,11 +934,11 @@ Steps live in `tests/steps/` and are shared across features (`given`, `when`, `t
 ### 12.4 CI
 
 - **Already in the repo:** GitHub Actions run ruff and git-secrets on every pull request and on every push to main.
-- **To add for v0:** `uv sync --locked` (fails if `uv.lock` is stale), pyright, `uv run pytest` (unit, graph and BDD), and the strict-replay eval (§9.5), which needs no API key. Live evals run on demand, not in CI.
+- **To add for v0:** `uv sync --locked` (fails if `uv.lock` is stale), pyright, `uv run pytest` (unit, graph and BDD), the strict-replay eval (`credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42`, no API key), and a check that `docs/rule_cards.md` matches `credsim rules cards`. Live evals run on demand, not in CI.
 
 ### 12.5 Layout
 
-**Record / replay:** see §11.3. A recorded demo run ships in the repo, so tests, CI and a reviewer cloning it can run the pipeline and eval without an API key.
+**Record / replay:** see §11.3. The demo recording `runs/demo/demo-v0-seed42/` ships in the repo, so tests, CI and a reviewer cloning it can run the pipeline and eval without an API key.
 
 ```
                        ┌──────────── composition root (app.py + Settings) ───────────────┐
@@ -938,41 +958,55 @@ Steps live in `tests/steps/` and are shared across features (`given`, `when`, `t
 ```
 
 ```
-pyproject.toml        # metadata, deps + groups, hatchling backend, ruff / pyright / pytest config
-uv.lock
-credsim.toml          # checked-in settings defaults (no secrets)
-.env.example          # names of the env vars and secrets; the real .env is git-ignored
-.github/workflows/    # ruff + git-secrets (existing); tests, pyright, replay eval (to add)
-src/credsim/
-  __about__.py        # version, bumped by hatch
-  settings.py         # the only place config is read (§12.1)
-  ports.py            # all Protocols
-  domain/             # pydantic models, exposure math
-  adapters/
-    news/             simulated.py, replay.py, rss.py
-    portfolio/        yaml_repo.py, sqlite_repo.py, entity_graph.py
-    resolution/       alias_resolver.py
-    generation/       taxonomy.py, rules.py, templates.py, paraphrase.py
-    analysts/         langgraph_analyst.py, baseline.py, masked.py
-    storage/          sqlite_store.py, memory_store.py
-    clock.py
-  agents/             # LangGraph only: state.py, tools.py, prompts.py, nodes/, analyst_graph.py, chat_graph.py
-  evals/              datasets.py, evaluators.py, runner.py   # Pydantic Evals
-  observability/      logging.py (structlog), telemetry.py (Logfire / OTLP / noop), errors.py (CredsimError taxonomy)
-  replay/             recorder.py, archive.py, replay_model.py, diff.py
-  app.py              # composition root: Settings -> adapters
-  cli.py              # CliApp subcommand models
-  ui.py               # Streamlit
-seed/                 countries.yaml, counterparties.yaml, facilities.yaml
-tests/
-  unit/  graph/       # plain pytest
-  fakes.py            # in-memory protocol fakes
-  steps/              # shared pytest-bdd step definitions
-features/             # .feature files: rules/, analyst/, policy/, cli_replay/
-evals/datasets/       # Pydantic Evals datasets (YAML / JSONL), versioned
-reports/
-logs/
-runs/                 # recordings and manifests (JsonlRunArchive) or runs.db
+credit-risk-simulator/
+├── pyproject.toml          # metadata, deps + groups, hatchling backend, ruff / pyright / pytest config
+├── uv.lock
+├── credsim.toml            # checked-in settings defaults, no secrets
+├── .env.example            # env var and secret names only; the real .env is git-ignored
+├── .gitignore              # runs/* ignored, except !runs/demo/
+├── CLAUDE.md  .mcp.json  .claude/skills/     # Claude Code setup (existing)
+├── .github/workflows/      # ruff + git-secrets (existing); tests, pyright, replay eval, rule-card check (to add)
+├── docs/
+│   ├── intent.md           # this document
+│   └── rule_cards.md       # generated by `credsim rules cards`
+├── scripts/                # git-secrets setup (existing)
+├── src/credsim/
+│   ├── __about__.py        # version, bumped by hatch
+│   ├── settings.py         # the only place config is read (§12.1)
+│   ├── ports.py            # every Protocol
+│   ├── domain/             # pure Python, no I/O, imports nothing else from credsim
+│   │   ├── models.py       # Country, Counterparty, Facility, NewsItem, Assessment, ObligorImpact, ...
+│   │   ├── exposure.py     # EAD, CCF, EL
+│   │   ├── taxonomy.py     # channels, families, CreditEvent and the per-type attribute schemas
+│   │   └── rules/          # RuleBook: registry, ChannelEffect / RuleOutcome / ObligorContext, one module per family, cards.py
+│   ├── adapters/
+│   │   ├── news/           # simulated.py (the generator), replay.py, rss.py
+│   │   ├── portfolio/      # yaml_repo.py, sqlite_repo.py, entity_graph.py
+│   │   ├── resolution/     # alias_resolver.py
+│   │   ├── generation/     # templates.py, paraphrase.py, oracle.py (OracleExtractor)
+│   │   ├── analysts/       # langgraph_analyst.py (calls agents/ builder), baseline.py, masked.py
+│   │   ├── storage/        # sqlite_store.py, memory_store.py
+│   │   └── clock.py
+│   ├── agents/             # the only LangGraph code
+│   │   ├── state.py  tools.py  prompts.py
+│   │   ├── nodes/          # extract.py (LlmEventExtractor), resolve.py, expand.py, apply_rules.py, assess.py, aggregate.py, validate.py, persist.py
+│   │   ├── analyst_graph.py  # build_analyst_graph(deps)
+│   │   └── chat_graph.py
+│   ├── evals/              # models.py, datasets.py, evaluators.py, runner.py (Pydantic Evals)
+│   ├── observability/      # logging.py (structlog), telemetry.py (Logfire / Langfuse / OTLP / noop), errors.py (CredsimError)
+│   ├── replay/             # models.py, recorder.py, archive.py, replay_model.py, diff.py
+│   ├── app.py              # composition root: Settings -> adapters
+│   ├── cli.py              # pydantic-settings CliApp subcommand models
+│   └── ui.py               # Streamlit
+├── seed/                   # countries.yaml, counterparties.yaml, facilities.yaml
+├── features/               # pytest-bdd: rules/, analyst/, policy/, cli_replay/
+├── tests/
+│   ├── unit/  graph/       # plain pytest
+│   ├── steps/              # shared pytest-bdd step definitions
+│   └── fakes.py            # in-memory protocol fakes
+├── evals/datasets/         # versioned eval cases (§9.2)
+├── reports/  logs/         # git-ignored
+└── runs/                   # git-ignored, except runs/demo/demo-v0-seed42/ (committed recording)
 ```
 
 ---
@@ -981,7 +1015,7 @@ runs/                 # recordings and manifests (JsonlRunArchive) or runs.db
 
 v0 is done when:
 
-1. `credsim seed && credsim run --source sim --ticks 30` works end to end from a fresh clone, with replay mode needing no API key.
+1. `credsim seed && credsim run --source sim --ticks 30` works end to end from a fresh clone, and `credsim eval --dataset analyst_golden_v1 --from-run demo-v0-seed42` runs with no API key.
 2. The book has ~12 real countries, ~30 Fortune Global 500 companies across at least five regions, 50+ facilities, and a non-trivial linkage graph.
 3. Every seam in §5 is a Protocol with at least one real adapter and one in-memory fake, and strict type checking passes.
 4. Swapping `--source sim` for `--source rss` runs the same analyst unchanged.

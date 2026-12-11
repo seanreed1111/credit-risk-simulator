@@ -24,7 +24,7 @@ Type keys are `snake_case`, unique across all families.
 
 ## Checklist (do every item)
 
-### 1. Attribute schema: `src/credsim/adapters/generation/taxonomy.py`
+### 1. Attribute schema: `src/credsim/domain/taxonomy.py`
 
 Add a Pydantic model and register it in the discriminated union on `type`:
 
@@ -41,12 +41,13 @@ class TariffAttributes(BaseModel):
 - Use units in names (`_pct`, `_bps`, `_x_ebitda`) so templates and rules can't misread them.
 - Map the type to its family in the family registry.
 - The LLM extractor's structured output is built from this union, so it picks up the new type
-  automatically. If `agents/prompts.py` lists types or gives examples, update that too and bump the
-  extract `prompt_version`.
+  automatically (`LlmEventExtractor`, `agents/nodes/extract.py`). If `agents/prompts.py` lists types or
+  gives examples, update that too and bump the extract `prompt_version`.
 
 ### 2. Generator distribution
 
-Where the generator keeps per-type distributions (§4.4), add one for the new type:
+In the generator's per-type distributions (§4.4, `src/credsim/adapters/news/simulated.py`), add one for
+the new type:
 
 - Realistic ranges for each attribute, plus which attributes are usually stated vs left unstated.
 - Allowed statuses (§4.3.4) and plausible subjects (which entities, roles and parties).
@@ -54,7 +55,7 @@ Where the generator keeps per-type distributions (§4.4), add one for the new ty
   the eval can't be passed on keywords.
 - Generation stays seeded and deterministic: draw only from the injected RNG.
 
-### 3. The rule: `src/credsim/adapters/generation/rules.py`
+### 3. The rule: the family's module in `src/credsim/domain/rules/`
 
 ```python
 @rule("tariff")
@@ -75,9 +76,12 @@ def tariff(event: CreditEvent, obligor: ObligorContext) -> RuleOutcome:
 
 ### 4. Rule tests and rule card
 
-- `tests/rules/test_<type>.py`: table-driven, one row per branch of the rule, including each opposite-
-  direction case, each `needs_judgement` path, and each status (`cancelled` reverses).
-- The rule card (inputs, logic, examples) the docs are generated from: regenerate it.
+- `tests/unit/rules/test_<type>.py`: table-driven, one row per branch of the rule, including each
+  opposite-direction case, each `needs_judgement` path, and each status (`cancelled` reverses).
+- A `features/rules/<type>.feature` Scenario Outline a credit person can read, with an `Examples:` row per
+  case (steps shared from `tests/steps/`). It must never call a live model.
+- Regenerate the rule cards: `uv run credsim rules cards` rewrites `docs/rule_cards.md` from the registry
+  and the feature scenarios. Commit it; CI fails on a stale file.
 
 ### 5. Text template: `src/credsim/adapters/generation/templates.py`
 
@@ -95,31 +99,35 @@ to the examples in §4.3.2 when it's a common one.
 
 ### 7. Eval cases (§9.2)
 
-- **Extraction set:** add a few hand-written items with tricky wording for this type (rumour vs announced,
+Datasets live in `evals/datasets/`; a new version is a new file, never an edit.
+
+- **Extraction set (`extraction_tricky_vN.yaml`):** add a few hand-written items with tricky wording for this type (rumour vs announced,
   the key attribute only implied, two events in one story).
-- **Rules set (hand-labelled):** add scenarios for the type with `expected` left empty and
+- **Rules set (`rules_handlabelled_vN.yaml`, hand-labelled):** add scenarios for the type with `expected` left empty and
   `reviewed: false`. **Don't fill in the expected direction by running the rule.** That would make the
   rules set circular (§9.3a). Tell the developer the scenarios need a person with credit experience to label.
-- The golden set is regenerated from the generator by seed; don't hand-edit it. Regenerating it changes
-  the dataset version, which the run manifest records.
+- The golden set (`analyst_golden_vN.jsonl`) is regenerated from the generator by seed; don't hand-edit
+  it. Regenerating it means a new version file, which the run manifest records.
 
 ### 8. Recordings
 
-Adding a type changes the extractor's schema, so the recorded demo run's extract calls no longer match
-(strict replay will raise `REPLAY_MISS`). Say so in your summary. Re-recording needs a live API key and
+Adding a type changes the extractor's schema, so the extract calls in the demo recording
+(`runs/demo/demo-v0-seed42/`) no longer match: strict replay raises `REPLAY_INPUT_CHANGED` (tool schemas
+changed). Say so in your summary. Re-recording needs a live API key and
 costs money: leave it to the developer unless they asked you to do it.
 
 ## Checks that prove nothing was missed
 
-Add (once) and keep green a completeness test, `tests/test_taxonomy_complete.py`. Adapt the registry
-names to whatever `taxonomy.py`, `rules.py` and `templates.py` actually export:
+Add (once) and keep green a completeness test, `tests/unit/test_taxonomy_complete.py`. Adapt the
+registry names to whatever `domain/taxonomy.py`, `domain/rules/` and `templates.py` actually export:
 
 ```python
 import re
 from pathlib import Path
 
-from credsim.adapters.generation import rules, taxonomy, templates
+from credsim.adapters.generation import templates
 from credsim.adapters.news import simulated
+from credsim.domain import rules, taxonomy
 
 TYPES = set(taxonomy.EVENT_TYPES) - {"other"}
 
@@ -136,8 +144,12 @@ def test_every_type_has_a_distribution() -> None:
     assert TYPES - set(simulated.DISTRIBUTIONS) == set()
 
 def test_every_type_has_rule_tests() -> None:
-    tested = {p.stem.removeprefix("test_") for p in Path("tests/rules").glob("test_*.py")}
+    tested = {p.stem.removeprefix("test_") for p in Path("tests/unit/rules").glob("test_*.py")}
     assert TYPES - tested == set()
+
+def test_every_type_has_a_rule_feature() -> None:
+    featured = {p.stem for p in Path("features/rules").glob("*.feature")}
+    assert TYPES - featured == set()
 
 def test_every_type_is_in_appendix_c() -> None:
     text = Path("docs/intent.md").read_text()
@@ -149,7 +161,8 @@ def test_every_type_is_in_appendix_c() -> None:
 Then run:
 
 ```bash
-uv run pytest tests/test_taxonomy_complete.py tests/rules -x
+uv run pytest tests/unit/test_taxonomy_complete.py tests/unit/rules features/rules -x
+uv run credsim rules cards && git diff --exit-code docs/rule_cards.md   # cards up to date
 uv run pytest -k "round_trip or generator"      # render/extract round trip, seeded generation
 uv run pyright && uv run ruff check .
 uv run credsim generate --n 50 --seed 42 --out /tmp/check.jsonl   # template mode: no API calls

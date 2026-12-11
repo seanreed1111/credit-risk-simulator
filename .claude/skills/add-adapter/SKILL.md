@@ -43,7 +43,9 @@ Put it where intent.md §12 says that kind of adapter lives:
 | `NewsSource` | `src/credsim/adapters/news/` |
 | `PortfolioRepository`, `EntityGraph` | `src/credsim/adapters/portfolio/` |
 | `EntityResolver` | `src/credsim/adapters/resolution/` |
-| `EventExtractor`, `ImpactRules`, `NewsRenderer` | `src/credsim/adapters/generation/` |
+| `EventExtractor` | LLM: `src/credsim/agents/nodes/extract.py`; others (e.g. `OracleExtractor`): `src/credsim/adapters/generation/` |
+| `ImpactRules` | `src/credsim/domain/rules/` (pure Python, no I/O) |
+| `NewsRenderer` | `src/credsim/adapters/generation/` |
 | `CreditAnalyst` | `src/credsim/adapters/analysts/` |
 | `AssessmentStore`, `NewsStore` | `src/credsim/adapters/storage/` |
 | `Clock` | `src/credsim/adapters/clock.py` |
