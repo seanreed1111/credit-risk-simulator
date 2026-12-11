@@ -24,7 +24,7 @@ Type keys are `snake_case`, unique across all families.
 
 ## Checklist (do every item)
 
-### 1. Attribute schema: `credsim/adapters/generation/taxonomy.py`
+### 1. Attribute schema: `src/credsim/adapters/generation/taxonomy.py`
 
 Add a Pydantic model and register it in the discriminated union on `type`:
 
@@ -54,7 +54,7 @@ Where the generator keeps per-type distributions (§4.4), add one for the new ty
   the eval can't be passed on keywords.
 - Generation stays seeded and deterministic: draw only from the injected RNG.
 
-### 3. The rule: `credsim/adapters/generation/rules.py`
+### 3. The rule: `src/credsim/adapters/generation/rules.py`
 
 ```python
 @rule("tariff")
@@ -79,7 +79,7 @@ def tariff(event: CreditEvent, obligor: ObligorContext) -> RuleOutcome:
   direction case, each `needs_judgement` path, and each status (`cancelled` reverses).
 - The rule card (inputs, logic, examples) the docs are generated from: regenerate it.
 
-### 5. Text template: `credsim/adapters/generation/templates.py`
+### 5. Text template: `src/credsim/adapters/generation/templates.py`
 
 - A template that states **every attribute in `stated` and none of the others**, and never states the
   impact on the lender (§4.5).

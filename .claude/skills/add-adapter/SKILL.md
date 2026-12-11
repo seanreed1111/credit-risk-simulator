@@ -1,6 +1,6 @@
 ---
 name: add-adapter
-description: Use when adding a new implementation of an existing credsim Protocol (a new NewsSource, PortfolioRepository, Telemetry backend, store, analyst, renderer...) or adding a brand-new Protocol to credsim/ports.py. Covers the Protocol, the adapter, the in-memory fake, the tests and the composition-root and config wiring, end to end.
+description: Use when adding a new implementation of an existing credsim Protocol (a new NewsSource, PortfolioRepository, Telemetry backend, store, analyst, renderer...) or adding a brand-new Protocol to src/credsim/ports.py. Covers the Protocol, the adapter, the in-memory fake, the tests and the composition-root and config wiring, end to end.
 ---
 
 # Add an adapter (or a new Protocol)
@@ -16,11 +16,11 @@ pieces exist: Protocol, adapter, fake, test, wiring. Don't stop after the adapte
   interface already covers it (`BaseChatModel` for LLMs, structlog's bound logger, the OpenTelemetry API),
   that interface *is* the seam. Don't wrap it again.
 
-Read the Protocol in `credsim/ports.py` and the existing adapters for it before writing anything.
+Read the Protocol in `src/credsim/ports.py` and the existing adapters for it before writing anything.
 
 ## 1. The Protocol (new seams only)
 
-In `credsim/ports.py`:
+In `src/credsim/ports.py`:
 
 ```python
 class ThingSource(Protocol):
@@ -28,7 +28,7 @@ class ThingSource(Protocol):
     def fetch(self, since: datetime) -> Iterable[Thing]: ...
 ```
 
-- Methods take and return domain models from `credsim/domain/`. Add any new model there (Pydantic v2),
+- Methods take and return domain models from `src/credsim/domain/`. Add any new model there (Pydantic v2),
   not in the adapter and not in `agents/state.py`.
 - Keep it minimal: only what callers need. Add `@runtime_checkable` only if some caller uses `isinstance`
   (as the eval does with `LabeledNewsSource`).
@@ -40,16 +40,16 @@ Put it where intent.md §12 says that kind of adapter lives:
 
 | Protocol | Directory |
 |---|---|
-| `NewsSource` | `credsim/adapters/news/` |
-| `PortfolioRepository`, `EntityGraph` | `credsim/adapters/portfolio/` |
-| `EntityResolver` | `credsim/adapters/resolution/` |
-| `EventExtractor`, `ImpactRules`, `NewsRenderer` | `credsim/adapters/generation/` |
-| `CreditAnalyst` | `credsim/adapters/analysts/` |
-| `AssessmentStore`, `NewsStore` | `credsim/adapters/storage/` |
-| `Clock` | `credsim/adapters/clock.py` |
-| `Telemetry` | `credsim/observability/telemetry.py` |
-| `RunRecorder`, `RunArchive` | `credsim/replay/` |
-| `EvalRunner` | `credsim/evals/runner.py` |
+| `NewsSource` | `src/credsim/adapters/news/` |
+| `PortfolioRepository`, `EntityGraph` | `src/credsim/adapters/portfolio/` |
+| `EntityResolver` | `src/credsim/adapters/resolution/` |
+| `EventExtractor`, `ImpactRules`, `NewsRenderer` | `src/credsim/adapters/generation/` |
+| `CreditAnalyst` | `src/credsim/adapters/analysts/` |
+| `AssessmentStore`, `NewsStore` | `src/credsim/adapters/storage/` |
+| `Clock` | `src/credsim/adapters/clock.py` |
+| `Telemetry` | `src/credsim/observability/telemetry.py` |
+| `RunRecorder`, `RunArchive` | `src/credsim/replay/` |
+| `EvalRunner` | `src/credsim/evals/runner.py` |
 
 Rules for the adapter class:
 
@@ -61,7 +61,7 @@ Rules for the adapter class:
 - **Import only from `credsim.ports`, `credsim.domain` and `credsim.observability`.** Never from another
   adapter, never from `credsim.agents`, never `langgraph` (unless the adapter *is* `LangGraphAnalyst`,
   which still only calls `agents.build_analyst_graph`).
-- **Errors:** raise a `CredsimError` subclass with a code from `credsim/observability/errors.py` (add the
+- **Errors:** raise a `CredsimError` subclass with a code from `src/credsim/observability/errors.py` (add the
   code to the §10.3 taxonomy if it's new, with `category`, `retryable` and a `remediation` that names the
   file, key or entity). Don't log and re-raise.
 - **Spans:** open spans for external calls with the injected `Telemetry.span(...)`.
@@ -105,15 +105,18 @@ Create `tests/adapters/test_<adapter_name>.py`:
 
 ## 5. Wiring
 
-1. In `credsim/app.py` (the composition root, the only place that imports adapters), add the adapter to
+1. In `src/credsim/app.py` (the composition root, the only place that imports adapters), add the adapter to
    the factory for its Protocol, keyed by a short name:
    ```python
    case "gdelt": return GdeltNewsSource(url=cfg.news.gdelt_url, clock=clock)
    ```
    An unknown name raises `CONFIG_BAD_ADAPTER`; a missing key raises `CONFIG_MISSING_KEY` naming the key and file.
-2. Add its config keys to `config.toml` with safe defaults, and document them there.
-3. If users pick it from the CLI (`--source`, `--analyst`), add the name to the Typer option's choices in
-   `credsim/cli.py`. The CLI passes the name through; it never imports the adapter.
+2. Add its settings as fields on the right sub-model in `src/credsim/settings.py` (pydantic-settings, with
+   safe defaults and a description), and put the defaults in `credsim.toml`. Secrets are `SecretStr` and
+   never go in `credsim.toml`. The adapter receives only its own sub-model, never the whole `Settings`.
+3. If users pick it from the CLI (`--news.source`, `--analyst.kind`), add the name to that settings field's
+   `Literal` type; pydantic-settings' `CliApp` builds the flag from it. The CLI passes the name through;
+   it never imports the adapter.
 4. If the adapter belongs in replay mode, make sure the composition root's replay branch still injects
    `ReplayChatModel` and the replaying tool wrappers around it.
 
@@ -123,8 +126,8 @@ Create `tests/adapters/test_<adapter_name>.py`:
 uv run ruff check . && uv run ruff format --check .
 uv run pyright
 uv run pytest
-rg -l '^\s*(from|import)\s+langgraph' credsim | rg -v '^credsim/agents/'          # must be empty
-rg -l 'credsim\.adapters|from \.+adapters' credsim | rg -v '^credsim/(app\.py|adapters/)'  # must be empty
+rg -l '^\s*(from|import)\s+langgraph' src/credsim | rg -v '^src/credsim/agents/'          # must be empty
+rg -l 'credsim\.adapters|from \.+adapters' src/credsim | rg -v '^src/credsim/(app\.py|adapters/)'  # must be empty
 ```
 
 Then update the adapters table in intent.md §5 so the spec lists the new implementation.

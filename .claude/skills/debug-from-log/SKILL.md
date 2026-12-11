@@ -71,7 +71,7 @@ The error names the `CallKey` position (node, obligor, call index) and the diffe
 
 ```bash
 uv run credsim replay <run_id> --item <item_id> --strict 2>&1 | tail -n 20
-git diff <manifest git_sha> -- credsim/agents/prompts.py credsim/agents/tools.py credsim/adapters/generation/taxonomy.py
+git diff <manifest git_sha> -- src/credsim/agents/prompts.py src/credsim/agents/tools.py src/credsim/adapters/generation/taxonomy.py
 ```
 
 Compare the recorded request for that call with what the code now builds. Common causes: an edited
@@ -89,7 +89,7 @@ re-record (live calls, so ask the developer first). If not, you've found the reg
    persist) whose output differs, or the first that errors, is where to look. A node can be named in the
    log (`validate`) while the cause is upstream (`assess` wrote the wrong number).
 2. **Walk the checkpoints.** The checkpoint thread is `run_id:item_id` (§11.2). In a scratch script
-   (outside `credsim/`), load the analyst graph with the run's checkpointer and print
+   (outside `src/credsim/`), load the analyst graph with the run's checkpointer and print
    `get_state_history({"configurable": {"thread_id": "<run_id>:<item_id>"}})` step by step: `events`,
    `candidates`, `impacts`, `validation_errors`, `attempts`.
 3. **Read the recorded calls** for that node: `RunArchive.calls(run_id, item_id)`, filtered on `node`

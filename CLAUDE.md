@@ -8,11 +8,14 @@ point into it. Read the relevant section before changing a component.
 ## Commands
 
 ```bash
-uv sync                          # install (Python 3.12)
+uv sync                          # create the env from uv.lock (Python 3.12)
 uv run ruff check . && uv run ruff format --check .
 uv run pyright                   # strict mode; adapters are checked against their Protocols structurally
-uv run pytest                    # unit + graph tests; no network, no API key
+uv run pytest                    # unit, graph and BDD tests; no network, no API key
 uv run pytest -k <name> -x       # one test, stop at first failure
+uv run pytest -m bdd             # pytest-bdd behaviour specs only
+uv build                         # sdist + wheel via hatchling
+uvx hatch version minor          # bump the version (hatch does versions only; uv owns envs)
 ```
 
 Before you say a change is done, run all four and the import checks below. All must pass.
@@ -32,17 +35,30 @@ git secrets --scan && git secrets --scan-history
 
 Never commit a key, even a revoked one: history is scanned too. Add a true false positive to `.gitallowed`.
 
+## Configuration and tooling (§12)
+
+- **pydantic-settings is the only source of config.** Every flag, env var and config value is a field on
+  `Settings` in `src/credsim/settings.py` (nested models, `CREDSIM_` prefix, `__` nesting). Precedence:
+  CLI > kwargs > env > `.env` > `credsim.toml` > field defaults. Never read `os.environ`/`os.getenv` or a
+  config file anywhere else (ruff `TID251` fails CI); secrets are `SecretStr`, from env or `.env` only.
+- **uv** owns Python, the env, `uv.lock`, dependency groups and running things. **hatchling** is the build
+  backend. **hatch** only bumps the version in `src/credsim/__about__.py`; define no hatch environments.
+- **Everything lives in `pyproject.toml`**: no `setup.py`, `setup.cfg`, `requirements.txt` or `pytest.ini`.
+- **Tests:** plain pytest for code; pytest-bdd `.feature` files in `features/` for rule behaviour, analyst
+  policy, end-to-end replay and CLI workflows, with shared steps in `tests/steps/`. Feature files never
+  call a live model.
+
 ## Architecture rules (these are the point of the project)
 
-1. **Protocols live in `credsim/ports.py`. Nowhere else.** Domain models live in `credsim/domain/`.
-   Adapters in `credsim/adapters/` implement the Protocols (§5).
-2. **Only the composition root picks adapters.** `credsim/app.py`, driven by `config.toml`, is the one
-   place that imports from `credsim/adapters/`. Domain code, graph nodes, the CLI, the dashboard and the
+1. **Protocols live in `src/credsim/ports.py`. Nowhere else.** Domain models live in `src/credsim/domain/`.
+   Adapters in `src/credsim/adapters/` implement the Protocols (§5).
+2. **Only the composition root picks adapters.** `src/credsim/app.py`, driven by `Settings`, is the one
+   place that imports from `src/credsim/adapters/`. Domain code, graph nodes, the CLI, the dashboard and the
    evals depend on `ports.py` only. No DI framework: constructor injection and plain functions.
 3. **Every Protocol has an in-memory fake in `tests/fakes.py`, and every adapter ships with a test.**
    The whole pipeline must run in unit tests with no network and no API key. For LLMs use LangChain's
    fake chat models; for logs use `structlog.testing.capture_logs`.
-4. **Nothing outside `credsim/agents/` imports LangGraph.** `LangGraphAnalyst`
+4. **Nothing outside `src/credsim/agents/` imports LangGraph.** `LangGraphAnalyst`
    (`adapters/analysts/langgraph_analyst.py`) calls `agents.build_analyst_graph(deps)` and keeps the result
    behind `CreditAnalyst`; it does not import `langgraph` itself. The CLI, dashboard and evals only see
    `CreditAnalyst`. (LangChain core types such as `BaseChatModel` are allowed outside `agents/`: they are
@@ -68,14 +84,14 @@ Never commit a key, even a revoked one: history is scanned too. Add a true false
 Import checks (each must print nothing):
 
 ```bash
-rg -l '^\s*(from|import)\s+langgraph' credsim | rg -v '^credsim/agents/'
-rg -l 'credsim\.adapters|from \.+adapters' credsim | rg -v '^credsim/(app\.py|adapters/)'
-rg -l 'GroundTruth|LabeledNewsSource|ground_truth' credsim/agents credsim/adapters/analysts
+rg -l '^\s*(from|import)\s+langgraph' src/credsim | rg -v '^src/credsim/agents/'
+rg -l 'credsim\.adapters|from \.+adapters' src/credsim | rg -v '^src/credsim/(app\.py|adapters/)'
+rg -l 'GroundTruth|LabeledNewsSource|ground_truth' src/credsim/agents src/credsim/adapters/analysts
 ```
 
 ## Errors and logging (§10)
 
-- Raise a `CredsimError` subclass from `credsim/observability/errors.py` with a stable `code`, `category`,
+- Raise a `CredsimError` subclass from `src/credsim/observability/errors.py` with a stable `code`, `category`,
   `retryable`, `remediation` and `context`. Add a new code to the taxonomy rather than raising a bare
   exception.
 - Log once, where the error is handled. Lower layers raise with context attached; they don't log and re-raise.
@@ -133,4 +149,4 @@ If the server isn't connected, carry on without it.
 
 Python 3.12, Pydantic v2 models, `typing.Protocol` (add `@runtime_checkable` only where code uses
 `isinstance`), full type hints (pyright strict), ruff for lint and format. Keep functions small and pure
-where the domain allows. Config values such as status weights and thresholds live in `config.toml`, not code.
+where the domain allows. Config values such as status weights and thresholds live in `credsim.toml`, read through `Settings`, not code.

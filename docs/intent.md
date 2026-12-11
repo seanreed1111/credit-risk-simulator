@@ -304,7 +304,7 @@ Generated stories about real firms are fiction, and some event types (restatemen
 
 ## 5. Component seams (Protocols)
 
-The core is written against protocols in `credsim/ports.py`. Adapters in `credsim/adapters/` implement them. Wiring happens in one composition root (`credsim/app.py`, driven by a TOML config). No DI framework: constructor injection and plain functions.
+The core is written against protocols in `credsim/ports.py`. Adapters in `credsim/adapters/` implement them. Wiring happens in one composition root (`credsim/app.py`), which reads a single typed `Settings` object (§12.1) and nothing else. No DI framework: constructor injection and plain functions.
 
 ```python
 from typing import Protocol, Iterable, runtime_checkable
@@ -557,7 +557,7 @@ A ReAct-style agent (`create_react_agent` or a hand-built `agent → ToolNode` l
 
 ## 8. How results are surfaced
 
-### 8.1 CLI (Typer)
+### 8.1 CLI (pydantic-settings)
 
 ```
 credsim seed                                  # load YAML seed
@@ -571,9 +571,14 @@ credsim runs list | show <run_id>
 credsim replay <run_id> [--item ID] [--strict]          # deterministic, no API calls
 credsim replay <run_id> --item ID --from-node assess --live   # fork: re-run from a node with a live model
 credsim diff <run_a> <run_b>                              # what changed between two runs
+credsim config show                                       # resolved settings and where each value came from
 ```
 
 `--source` and `--analyst` just pick adapters in the composition root. That's the protocol design showing up in the UX.
+
+The CLI is built with pydantic-settings' own CLI support (`CliApp` with one subcommand model per command), so every flag is a field on a settings model. `--help`, environment variables and `credsim.toml` can't drift apart because they're generated from the same model (§12.1).
+
+**Decided (2026-12-11):** keep `CliApp`. If its plainer help output ever becomes a problem, Typer can sit on top as a thin layer that passes flags into `Settings(...)` as overrides, which still keeps settings the single source.
 
 ### 8.2 Dashboard (Streamlit)
 
@@ -808,24 +813,115 @@ LangGraph and Protocols are fixed. The rest are defaults; change any of them.
 
 | Concern | Default |
 |---|---|
-| Language / tooling | Python 3.12, `uv`, pyright (strict) or mypy, ruff |
+| Language / tooling | Python 3.12; uv, hatchling, hatch (§12.2); pyright (strict) or mypy; ruff |
+| Configuration | pydantic-settings, the only source of config (§12.1) |
 | Seams | `typing.Protocol` in `ports.py` |
 | Orchestration | LangGraph (`StateGraph`, `Send`, `ToolNode`, `interrupt`, SQLite checkpointer) |
 | LLM client | `langchain-anthropic`: `claude-sonnet-5-5` for assess, aggregate and chat; `claude-haiku-5-5` for extract, paraphrase and judging |
 | Models / validation | Pydantic v2 |
 | Storage | SQLite (SQLModel or SQLAlchemy) |
 | Real news | `feedparser` over RSS |
-| CLI / UI | Typer / Streamlit |
+| CLI / UI | pydantic-settings `CliApp` / Streamlit |
 | Logging | structlog (JSON lines + Logfire processor) |
-| Tracing | Pydantic Logfire by default; Langfuse as an alternative adapter; both behind `Telemetry`, picked in config (`telemetry.backend = "logfire" | "langfuse" | "both"`) |
+| Tracing | Pydantic Logfire by default; Langfuse as an alternative adapter; both behind `Telemetry`, picked by `telemetry.backend` in settings (`logfire` | `langfuse` | `both` | `none`) |
 | Agent evals | Pydantic Evals (`pydantic-evals[logfire]` for span-based checks) |
 | Replay | Own `RunRecorder` / `RunArchive` + LangGraph SQLite checkpointer |
-| Tests | pytest with in-memory fakes for every protocol and LangChain's fake chat model |
+| Tests | pytest + pytest-bdd (§12.3), in-memory fakes for every protocol, LangChain's fake chat model |
+| CI | GitHub Actions: ruff and git-secrets on every PR and push to main (already in the repo); type check and tests to add (§12.4) |
+
+### 12.1 Configuration: pydantic-settings is the only source
+
+Every flag, environment variable and config value goes through one typed `Settings` model in `credsim/settings.py`. No module reads `os.environ`, `os.getenv` or a config file itself (the one exception, writing third-party variables, is below); a ruff banned-API rule (`TID251`) bans `os.environ` / `os.getenv` outside `settings.py` and `app.py`, so a stray one fails CI.
+
+**Shape.** Nested Pydantic models, one per concern, so each adapter gets only its own slice:
+
+```python
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="CREDSIM_",
+        env_nested_delimiter="__",          # CREDSIM_TELEMETRY__BACKEND=langfuse
+        env_file=".env",
+        toml_file="credsim.toml",
+        extra="forbid",                     # a typo in a key is an error, not a silent no-op
+    )
+    news: NewsSettings                      # source = "sim" | "replay" | "rss", feeds, seed
+    portfolio: PortfolioSettings            # seed dir, sqlite path
+    analyst: AnalystSettings                # kind, mode = "rules_first" | "llm_judgement", retries
+    models: ModelSettings                   # model ids per role (extract, assess, judge, ...), temperatures
+    rules: RulesSettings                    # rulebook version, status weights, neutral band
+    telemetry: TelemetrySettings            # backend = "logfire" | "langfuse" | "both" | "none", sampling
+    logging: LoggingSettings                # level, json / console, log dir
+    replay: ReplaySettings                  # mode = "record" | "strict" | "off", runs dir
+    evals: EvalSettings                     # dataset path and version, judge model
+    secrets: SecretSettings                 # ANTHROPIC_API_KEY, LOGFIRE_TOKEN, LANGFUSE_* as SecretStr
+```
+
+**Precedence**, highest first, set explicitly in `settings_customise_sources` so nobody has to remember the library default:
+
+1. CLI flags (`--analyst.mode llm_judgement`)
+2. Keyword arguments in code (tests and the eval runner)
+3. Environment variables (`CREDSIM_...`)
+4. `.env` file (local development only, git-ignored)
+5. `credsim.toml` (checked in; the defaults a reviewer sees)
+6. Field defaults in `settings.py`
+
+**Secrets** are `SecretStr` fields, so they never appear in logs, traces, `repr` or the run manifest. They're read from the environment or `.env` only, never from `credsim.toml`. Third-party keys keep their usual names via field aliases (`ANTHROPIC_API_KEY`, not `CREDSIM_ANTHROPIC_API_KEY`), because the SDKs and other tools expect them.
+
+**Libraries that read their own environment variables.** The LangSmith OTel bridge (`LANGSMITH_*`) and the OTLP exporter (`OTEL_EXPORTER_OTLP_*`) read `os.environ` directly. The composition root is the one place allowed to write them: it derives them from `Settings.telemetry` and sets them **before** importing LangChain, as Logfire's LangGraph guide requires. They're outputs of settings, never inputs.
+
+**Wiring.** `app.py` builds `Settings` once, then picks one adapter per protocol from it and passes each adapter its own sub-model. Adapters never see the whole `Settings`. Tests build `Settings(...)` with keyword arguments and get the same wiring as production.
+
+**Recorded with every run.** The run manifest (§11) stores the resolved settings with secrets dropped, plus which source set each value. `credsim config show` prints the same thing, so "why did it use Langfuse?" has a one-command answer.
+
+### 12.2 Tooling: uv, hatchling and hatch
+
+The three overlap, so each gets one job:
+
+| Tool | Owns | Doesn't do |
+|---|---|---|
+| **uv** | Python version, the virtual environment, dependency resolution and `uv.lock`, dependency groups (`dev`, `test`, `eval`), running everything (`uv run pytest`, `uv run credsim ...`), building (`uv build`) | Bumping the version (uv can't set a dynamic version) |
+| **hatchling** | Build backend in `pyproject.toml` (`[build-system] requires = ["hatchling"]`), wheel contents, the dynamic version read from `src/credsim/__about__.py` | Anything at run time |
+| **hatch** | Version bumps only: `hatch version minor` edits `__about__.py` | Environments. Hatch's own environments would duplicate uv's and drift from `uv.lock`, so the repo defines none |
+
+**`pyproject.toml`** holds everything: project metadata, `dynamic = ["version"]`, dependencies and dependency groups, `[tool.hatch.version]`, `[tool.hatch.build]`, `[tool.ruff]`, `[tool.pyright]`, `[tool.pytest.ini_options]` (including `bdd_features_base_dir`) and the `credsim` entry point. No `setup.py`, `setup.cfg`, `requirements.txt` or `pytest.ini`.
+
+Common commands, all through uv:
+
+```
+uv sync                         # create the env from uv.lock
+uv run pytest                   # unit, graph and BDD tests
+uv run pytest -m bdd            # behaviour specs only
+uv run credsim eval ...         # evals
+uv build                        # sdist + wheel via hatchling
+uvx hatch version minor         # bump the version
+```
+
+### 12.3 Tests: pytest and pytest-bdd
+
+Plain pytest tests and pytest-bdd scenarios run in the same `pytest` session. The split:
+
+| Goes in `.feature` files (pytest-bdd) | Stays as plain pytest |
+|---|---|
+| **Rule behaviour** a credit person can read and check: "Given a borrower with 4× leverage and an unsecured loan from us, when it announces a debt-funded acquisition worth 2× EBITDA, then leverage is negative and severity is at least 3." Scenario Outlines with `Examples:` tables cover each rule's cases, which makes the feature files double as the rule cards in §4.3.6 | Exposure math, schema validation, the entity resolver, adapters, settings precedence |
+| **End-to-end analyst behaviour** in replay mode: "Given the recorded Brazil devaluation run, when it's replayed strictly, then Vale is positive and the sovereign is negative, with zero API calls" | Each graph node in isolation, with protocol fakes and LangChain's fake chat model |
+| **Analyst policy** that should hold whatever the model: never names an obligor that isn't in the book; a rumour never scores above severity 2; an `other` event always goes to judgement | Property-style tests on the generator (same seed, same events) |
+| **CLI and replay workflows**: record, replay, fork, diff | Telemetry and logging processors |
+
+Feature files never call a live model. Anything that needs one belongs in the Pydantic Evals suite (§9), which scores quality across a dataset; a feature file checks a behaviour holds, case by case, and must pass every time.
+
+Steps live in `tests/steps/` and are shared across features (`given`, `when`, `then` with `parsers.parse` for numbers and names; `target_fixture` to pass results between steps). Markers: `bdd`, `unit`, `graph`, `slow`.
+
+### 12.4 CI
+
+- **Already in the repo:** GitHub Actions run ruff and git-secrets on every pull request and on every push to main.
+- **To add for v0:** `uv sync --locked` (fails if `uv.lock` is stale), pyright, `uv run pytest` (unit, graph and BDD), and the strict-replay eval (§9.5), which needs no API key. Live evals run on demand, not in CI.
+
+### 12.5 Layout
 
 **Record / replay:** see §11.3. A recorded demo run ships in the repo, so tests, CI and a reviewer cloning it can run the pipeline and eval without an API key.
 
 ```
-                       ┌──────────── composition root (app.py + config.toml) ────────────┐
+                       ┌──────────── composition root (app.py + Settings) ───────────────┐
                        │ picks one adapter per protocol and injects them                  │
                        └──────────────────────────────────────────────────────────────────┘
  NewsSource            PortfolioRepository / EntityGraph        AssessmentStore / NewsStore
@@ -842,7 +938,14 @@ LangGraph and Protocols are fixed. The rest are defaults; change any of them.
 ```
 
 ```
-credsim/
+pyproject.toml        # metadata, deps + groups, hatchling backend, ruff / pyright / pytest config
+uv.lock
+credsim.toml          # checked-in settings defaults (no secrets)
+.env.example          # names of the env vars and secrets; the real .env is git-ignored
+.github/workflows/    # ruff + git-secrets (existing); tests, pyright, replay eval (to add)
+src/credsim/
+  __about__.py        # version, bumped by hatch
+  settings.py         # the only place config is read (§12.1)
   ports.py            # all Protocols
   domain/             # pydantic models, exposure math
   adapters/
@@ -857,11 +960,16 @@ credsim/
   evals/              datasets.py, evaluators.py, runner.py   # Pydantic Evals
   observability/      logging.py (structlog), telemetry.py (Logfire / OTLP / noop), errors.py (CredsimError taxonomy)
   replay/             recorder.py, archive.py, replay_model.py, diff.py
-  app.py              # composition root
-  cli.py
+  app.py              # composition root: Settings -> adapters
+  cli.py              # CliApp subcommand models
   ui.py               # Streamlit
 seed/                 countries.yaml, counterparties.yaml, facilities.yaml
-tests/                fakes.py + unit and graph tests
+tests/
+  unit/  graph/       # plain pytest
+  fakes.py            # in-memory protocol fakes
+  steps/              # shared pytest-bdd step definitions
+features/             # .feature files: rules/, analyst/, policy/, cli_replay/
+evals/datasets/       # Pydantic Evals datasets (YAML / JSONL), versioned
 reports/
 logs/
 runs/                 # recordings and manifests (JsonlRunArchive) or runs.db
@@ -883,7 +991,9 @@ v0 is done when:
 8. Every ERROR log line carries an error code, category, retryable flag, remediation, `trace_id` and a working `replay_cmd`.
 9. Any run, including an eval run, can be replayed in strict mode with zero API calls and produce identical assessments; forking from a node works.
 10. Logfire shows one trace per item covering ingest, every graph node, LLM and tool call, with structlog events alongside; switching `telemetry.backend` to `langfuse` shows the same trace in Langfuse with no code change.
-11. The README has the architecture and graph diagrams, the eval table (including the prior-conflict slice and masking ablation), a worked example, and the note on simulated news about real companies.
+11. All configuration comes through `Settings` (pydantic-settings); `credsim config show` explains every value, and CI fails on any `os.environ` read outside `settings.py`.
+12. `uv sync --locked && uv run pytest` passes from a fresh clone, including the pytest-bdd rule and policy features, and `uv build` produces a wheel via hatchling.
+13. The README has the architecture and graph diagrams, the eval table (including the prior-conflict slice and masking ablation), a worked example, and the note on simulated news about real companies.
 
 ---
 
@@ -1149,7 +1259,7 @@ Product descriptions not covered by these sources (bridge loans, RBL, ABL, ASR, 
 
 ---
 
-## Appendix B: Sources for evals, logging and tracing (checked 2026-12-11)
+## Appendix B: Sources for evals, logging, tracing and tooling (checked 2026-12-11)
 
 - Pydantic Evals overview: works with any Python function, no dependency on Pydantic AI, YAML / JSON datasets, online evaluation. https://pydantic.dev/docs/ai/evals/
 - Pydantic Evals built-in evaluators, including `LLMJudge`, `HasMatchingSpan`, `ConfusionMatrixEvaluator`, `PrecisionRecallEvaluator`. https://pydantic.dev/docs/ai/evals/evaluators/built-in/
@@ -1158,6 +1268,10 @@ Product descriptions not covered by these sources (bridge loans, RBL, ABL, ASR, 
 - Logfire alternative backends: export to any OTLP backend, `send_to_logfire=False`. https://pydantic.dev/docs/logfire/how-to-guides/alternative-backends/
 - Logfire structlog integration: `logfire.StructlogProcessor()` placed before the renderer. https://pydantic.dev/docs/logfire/integrations/logging/structlog/
 - structlog framework integration: OpenTelemetry span processor example, `contextvars` binding. https://www.structlog.org/en/25.5.0/frameworks.html
+- pydantic-settings: `settings_customise_sources`, `TomlConfigSettingsSource`, `env_prefix`, `env_nested_delimiter`, CLI support (`CliApp`, `cli_parse_args`; the CLI source is the top source by default). https://pydantic.dev/docs/validation/2.12/concepts/pydantic_settings/ and https://pydantic.dev/docs/validation/latest/api/pydantic_settings/
+- Hatch with uv: hatch environments can use uv as installer (not used here, since uv owns environments). https://hatch.pypa.io/dev/how-to/environment/select-installer/
+- uv can't get or set dynamic project versions, so version bumps go through hatch. https://pydevtools.com/handbook/how-to/how-to-add-dynamic-versioning-to-uv-projects/
+- pytest-bdd 9.x: `scenarios()`, `given` / `when` / `then`, parsers, `target_fixture`, Scenario Outlines with multiple `Examples`, `datatable`, `bdd_features_base_dir`. https://pytest-bdd.readthedocs.io/en/latest/
 - LangGraph time travel: replay re-executes nodes after the checkpoint; `update_state` forks. https://docs.langchain.com/oss/python/langgraph/use-time-travel
 - Langfuse OpenTelemetry ingestion: `/api/public/otel`, HTTP / JSON and HTTP / protobuf, GenAI attribute mapping, propagate attributes to every span. https://langfuse.com/integrations/native/opentelemetry.md
 - Langfuse LangGraph integration: `CallbackHandler` from `langfuse.langchain`. https://langfuse.com/integrations/frameworks/langgraph.md

@@ -10,7 +10,7 @@ so the analyst can be scored against a baseline.
 
 ## Status
 
-v0 is at the spec stage. There is no code yet.
+v0 is at the spec stage. There is no code yet beyond an empty `credsim` package.
 
 - [`docs/intent.md`](docs/intent.md): the v0 intent, covering scope, domain model, architecture,
   observability, record and replay, and evaluation.
@@ -19,8 +19,11 @@ v0 is at the spec stage. There is no code yet.
 
 ## Planned stack
 
-Python 3.12 with uv, `typing.Protocol` at every seam, LangGraph for orchestration, Pydantic,
-structlog, Pydantic Logfire and Pydantic Evals.
+Python 3.12 with uv (environments and `uv.lock`), hatchling (build backend) and hatch (version bumps),
+all configured in `pyproject.toml`. pydantic-settings is the only source of configuration: every flag,
+environment variable and config value goes through one `Settings` model. `typing.Protocol` at every seam,
+LangGraph for orchestration, Pydantic, structlog, Pydantic Logfire and Pydantic Evals. Tests use pytest
+and pytest-bdd.
 
 ## Checks
 

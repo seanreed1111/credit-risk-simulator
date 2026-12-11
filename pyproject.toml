@@ -1,5 +1,53 @@
-# Ruff settings only for now. The [project] table comes with the first code (see docs/intent.md).
+# Everything lives here (docs/intent.md §12.2). Dependencies, groups and the credsim entry point
+# are added with the first code.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "credsim"
+dynamic = ["version"]
+description = "Simulated corporate credit desk: a LangGraph analyst rates news as positive, negative or neutral for a loan book."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.hatch.version]
+path = "src/credsim/__about__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/credsim"]
+
 [tool.ruff]
 target-version = "py312"
 # Code blocks in the Markdown spec and skills are sketches, not source; keep Ruff to real Python files.
 extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+# pydantic-settings is the only source of config (§12.1): no direct environment reads elsewhere.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.environ".msg = "Read config through credsim.settings.Settings (pydantic-settings), not os.environ."
+"os.getenv".msg = "Read config through credsim.settings.Settings (pydantic-settings), not os.getenv."
+
+[tool.ruff.lint.per-file-ignores]
+"src/credsim/settings.py" = ["TID251"]
+"src/credsim/app.py" = ["TID251"]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+include = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+bdd_features_base_dir = "features/"
+addopts = ["--strict-markers"]
+markers = [
+    "bdd: pytest-bdd behaviour specs",
+    "unit: plain unit tests",
+    "graph: analyst graph tests",
+    "slow: slow tests",
+    "live: needs the network or a live model; not in the default run",
+]
