@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "credit_risk_simulator",
+  "project_id": "1be3c346-fb87-47c6-a616-8a3bbaf5427f"
+}
